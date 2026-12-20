@@ -39,6 +39,14 @@ curl -H "X-Emby-Token: $JELLYFIN_API_KEY" -H "Content-Type: application/json" \
   http://127.0.0.1:8096/Drtv/Add
 ```
 
+## Updates from GitHub
+
+Every push to `main` runs `.github/workflows/release.yml`: it builds the plugin, creates a GitHub release (`v1.0.<run>.0`) with the plugin zip, and publishes the Jellyfin repository manifest to GitHub Pages.
+
+Repository manifest URL: `https://kresten.xyz/jellyfin-plugin-drtv/manifest.json`
+
+Add that URL once in Dashboard -> Plugins -> Repositories. Jellyfin's "Check for plugin updates" task then installs new builds automatically (`autoUpdate` is true in `meta.json`).
+
 ## Notes
 
 See `NOTES.md` for architecture, DRTV API details, Jellyfin 10.11 gotchas, and verification results.

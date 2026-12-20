@@ -10,7 +10,7 @@
   "timestamp": "2026-12-20T00:00:00Z",
   "version": "1.0.0.0",
   "status": "Active",
-  "autoUpdate": false,
+  "autoUpdate": true,
   "assemblies": [
     "Jellyfin.Plugin.Drtv.dll"
   ]
