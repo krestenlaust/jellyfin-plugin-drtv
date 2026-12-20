@@ -39,7 +39,6 @@
             </div>
         </div>
     </div>
-</div>
 
 <script>
 (function () {
@@ -153,12 +152,8 @@
         setStatus('searchStatus', 'Searching...');
         var results = document.getElementById('searchResults');
         results.textContent = '';
-        var sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
-        var url = 'https://api.drtv-platform.dr.dk/api/v2/search?term=' + encodeURIComponent(term)
-            + '&sessionId=' + encodeURIComponent(sessionId)
-            + '&group=0&device=web_browser&lang=da&max_results=20&sub=Anonymous'
-            + '&ff=idp,ldp,rpt&segments=drtv,optedout';
-        fetch(url, { headers: { accept: 'application/json' } }).then(function (response) {
+        var url = '/Drtv/Search?term=' + encodeURIComponent(term);
+        api(url, { headers: { accept: 'application/json' } }).then(function (response) {
             if (!response.ok) {
                 throw new Error('HTTP ' + response.status);
             }
@@ -283,3 +278,4 @@
     load();
 })();
 </script>
+</div>
