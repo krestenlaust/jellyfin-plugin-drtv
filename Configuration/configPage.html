@@ -1,0 +1,285 @@
+<div id="drtvConfigPage" data-role="page" class="page type-interior pluginConfigurationPage">
+    <div data-role="content">
+        <div class="content-primary">
+            <h2 style="margin-top:0;">DRTV</h2>
+            <p style="opacity:0.8;margin-bottom:1.5em;">Series and films listed below are synced into the library folder as regular Jellyfin items. Playback resolves the stream with yt-dlp.</p>
+
+            <div style="margin-bottom:1.6em;">
+                <label for="txtSearch" style="display:block;font-weight:600;margin-bottom:0.3em;">Find series or film</label>
+                <div style="display:flex;gap:0.6em;">
+                    <input id="txtSearch" type="text" spellcheck="false" placeholder="Search DRTV" style="flex:1;box-sizing:border-box;padding:0.5em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;" />
+                    <button id="btnSearch" type="button" style="padding:0.5em 1.2em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;font-weight:600;cursor:pointer;">Search</button>
+                </div>
+                <div id="searchStatus" style="opacity:0.7;font-size:0.9em;margin-top:0.3em;"></div>
+                <div id="searchResults" style="margin-top:0.6em;"></div>
+            </div>
+
+            <div style="margin-bottom:1.2em;">
+                <label for="txtUrls" style="display:block;font-weight:600;margin-bottom:0.3em;">Selected series and films (one per line)</label>
+                <textarea id="txtUrls" rows="8" spellcheck="false" style="width:100%;box-sizing:border-box;padding:0.5em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;font-family:monospace;"></textarea>
+                <div style="opacity:0.7;font-size:0.9em;margin-top:0.3em;">Example: https://www.dr.dk/drtv/serie/frank-and-kastaniegaarden_6954</div>
+            </div>
+
+            <div style="margin-bottom:1.2em;">
+                <label for="txtLibraryPath" style="display:block;font-weight:600;margin-bottom:0.3em;">Library folder</label>
+                <input id="txtLibraryPath" type="text" style="width:100%;box-sizing:border-box;padding:0.5em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;" />
+                <div style="opacity:0.7;font-size:0.9em;margin-top:0.3em;">Folder on the server where items are written. Add it as a "Mixed movies and shows" library in Jellyfin.</div>
+            </div>
+
+            <div style="margin-bottom:1.2em;">
+                <label for="txtYtDlpPath" style="display:block;font-weight:600;margin-bottom:0.3em;">yt-dlp path</label>
+                <input id="txtYtDlpPath" type="text" style="width:100%;box-sizing:border-box;padding:0.5em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;" />
+                <div style="opacity:0.7;font-size:0.9em;margin-top:0.3em;">Executable name or absolute path available to the Jellyfin server process.</div>
+            </div>
+
+            <div style="display:flex;gap:0.8em;align-items:center;flex-wrap:wrap;">
+                <button id="btnSave" type="button" style="padding:0.55em 1.3em;border:0;border-radius:4px;background:#00a4dc;color:#fff;font-weight:600;cursor:pointer;">Save</button>
+                <button id="btnSync" type="button" style="padding:0.55em 1.3em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;font-weight:600;cursor:pointer;">Sync now</button>
+                <span id="drtvStatus" role="status" style="opacity:0.85;"></span>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+(function () {
+    var pluginId = '9a3f6c1e-4f52-4d8a-b9a7-2c5e8d41b6f3';
+    var taskKey = 'd4f1a7c2-3b8e-4e6a-9f21-7c5d2b8a1e64';
+
+    function baseUrl() {
+        var href = window.location.href;
+        var idx = href.toLowerCase().lastIndexOf('/web');
+        return idx !== -1 ? href.substring(0, idx) : window.location.origin;
+    }
+
+    function accessToken() {
+        try {
+            var creds = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}');
+            var servers = creds.Servers || [];
+            var current = servers.filter(function (s) { return s.AccessToken; })[0] || servers[0];
+            return current && current.AccessToken ? current.AccessToken : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function api(path, options) {
+        options = options || {};
+        options.headers = options.headers || {};
+        var token = accessToken();
+        if (token) {
+            options.headers['X-Emby-Token'] = token;
+        }
+        return fetch(baseUrl() + path, options);
+    }
+
+    function setStatus(id, text) {
+        document.getElementById(id).textContent = text;
+    }
+
+    function selectedUrls() {
+        return document.getElementById('txtUrls').value.split('\n')
+            .map(function (line) { return line.trim(); })
+            .filter(function (line) { return line.length > 0; });
+    }
+
+    function addUrl(url) {
+        var urls = selectedUrls();
+        if (urls.indexOf(url) === -1) {
+            urls.push(url);
+            document.getElementById('txtUrls').value = urls.join('\n');
+        }
+        setStatus('drtvStatus', 'Selection changed. Click Save to apply.');
+        refreshAddButtons();
+    }
+
+    function refreshAddButtons() {
+        var urls = selectedUrls();
+        var buttons = document.querySelectorAll('#searchResults button[data-url]');
+        for (var i = 0; i < buttons.length; i++) {
+            var added = urls.indexOf(buttons[i].getAttribute('data-url')) !== -1;
+            buttons[i].textContent = added ? 'Added' : 'Add';
+            buttons[i].disabled = added;
+            buttons[i].style.opacity = added ? '0.5' : '1';
+        }
+    }
+
+    function renderRow(item, kind) {
+        var row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:0.8em;align-items:center;justify-content:space-between;padding:0.45em 0;border-bottom:1px solid rgba(128,128,128,0.2);';
+
+        var text = document.createElement('div');
+        text.style.cssText = 'min-width:0;';
+        var title = document.createElement('div');
+        title.style.cssText = 'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        title.textContent = item.title || item.path;
+        var meta = document.createElement('div');
+        meta.style.cssText = 'opacity:0.7;font-size:0.85em;';
+        meta.textContent = kind + (item.releaseYear ? ' \u00b7 ' + item.releaseYear : '');
+        text.appendChild(title);
+        text.appendChild(meta);
+        row.appendChild(text);
+
+        var url = 'https://www.dr.dk/drtv' + item.path;
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('data-url', url);
+        button.textContent = 'Add';
+        button.style.cssText = 'flex:none;padding:0.35em 0.9em;border:1px solid rgba(128,128,128,0.5);border-radius:4px;background:transparent;color:inherit;cursor:pointer;';
+        button.addEventListener('click', function () { addUrl(url); });
+        row.appendChild(button);
+        return row;
+    }
+
+    function addSection(container, heading, items, kind) {
+        if (!items || !items.length) {
+            return;
+        }
+        var h = document.createElement('div');
+        h.style.cssText = 'font-weight:600;margin:0.8em 0 0.2em;opacity:0.85;';
+        h.textContent = heading;
+        container.appendChild(h);
+        items.forEach(function (item) {
+            container.appendChild(renderRow(item, kind));
+        });
+    }
+
+    function search() {
+        var term = document.getElementById('txtSearch').value.trim();
+        if (term.length < 2) {
+            setStatus('searchStatus', 'Enter at least two characters.');
+            return;
+        }
+        setStatus('searchStatus', 'Searching...');
+        var results = document.getElementById('searchResults');
+        results.textContent = '';
+        var sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
+        var url = 'https://api.drtv-platform.dr.dk/api/v2/search?term=' + encodeURIComponent(term)
+            + '&sessionId=' + encodeURIComponent(sessionId)
+            + '&group=0&device=web_browser&lang=da&max_results=20&sub=Anonymous'
+            + '&ff=idp,ldp,rpt&segments=drtv,optedout';
+        fetch(url, { headers: { accept: 'application/json' } }).then(function (response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        }).then(function (data) {
+            var series = (data.series && data.series.items) || [];
+            var films = ((data.playable && data.playable.items) || []).filter(function (item) {
+                return item.type !== 'episode';
+            });
+            addSection(results, 'Series', series, 'Series');
+            addSection(results, 'Films and programmes', films, 'Film / programme');
+            if (!series.length && !films.length) {
+                setStatus('searchStatus', 'No matches.');
+            } else {
+                setStatus('searchStatus', '');
+            }
+            refreshAddButtons();
+        }).catch(function (err) {
+            setStatus('searchStatus', 'Search failed: ' + err.message);
+        });
+    }
+
+    function load() {
+        api('/Plugins/' + pluginId + '/Configuration').then(function (response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        }).then(function (config) {
+            document.getElementById('txtLibraryPath').value = config.LibraryPath || '';
+            document.getElementById('txtYtDlpPath').value = config.YtDlpPath || '';
+            document.getElementById('txtUrls').value = (config.Urls || []).join('\n');
+            setStatus('drtvStatus', '');
+            refreshAddButtons();
+        }).catch(function (err) {
+            setStatus('drtvStatus', 'Could not load configuration: ' + err.message);
+        });
+    }
+
+    document.getElementById('btnSearch').addEventListener('click', search);
+    document.getElementById('txtSearch').addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            search();
+        }
+    });
+    document.getElementById('txtUrls').addEventListener('input', refreshAddButtons);
+
+    document.getElementById('btnSave').addEventListener('click', function () {
+        var body = {
+            Urls: selectedUrls(),
+            LibraryPath: document.getElementById('txtLibraryPath').value.trim(),
+            YtDlpPath: document.getElementById('txtYtDlpPath').value.trim()
+        };
+        setStatus('drtvStatus', 'Saving...');
+        api('/Plugins/' + pluginId + '/Configuration', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        }).then(function (response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            setStatus('drtvStatus', 'Saved. Run "Sync now" to update the library.');
+        }).catch(function (err) {
+            setStatus('drtvStatus', 'Save failed: ' + err.message);
+        });
+    });
+
+    function findTaskId(callback) {
+        api('/ScheduledTasks').then(function (response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        }).then(function (tasks) {
+            var match = (tasks || []).filter(function (t) {
+                return t.Key === taskKey || t.Name === 'DRTV Sync';
+            })[0];
+            if (!match) {
+                throw new Error('task not found');
+            }
+            callback(match.Id);
+        }).catch(function (err) {
+            setStatus('drtvStatus', 'Could not find sync task: ' + err.message);
+        });
+    }
+
+    function pollTask(taskId) {
+        api('/ScheduledTasks/' + taskId).then(function (response) {
+            return response.ok ? response.json() : null;
+        }).then(function (task) {
+            if (!task) {
+                setStatus('drtvStatus', 'Sync task not found.');
+                return;
+            }
+            if (task.State === 'Running' || task.State === 'Cancelling') {
+                setStatus('drtvStatus', 'Sync: ' + task.State + (task.CurrentProgressPercentage != null ? ' ' + Math.round(task.CurrentProgressPercentage) + '%' : ''));
+                setTimeout(function () { pollTask(taskId); }, 2000);
+            } else {
+                setStatus('drtvStatus', 'Sync idle.');
+            }
+        }).catch(function () {
+            setTimeout(function () { pollTask(taskId); }, 3000);
+        });
+    }
+
+    document.getElementById('btnSync').addEventListener('click', function () {
+        setStatus('drtvStatus', 'Starting sync...');
+        findTaskId(function (taskId) {
+            api('/ScheduledTasks/Running/' + taskId, { method: 'POST' }).then(function (response) {
+                if (!response.ok) {
+                    throw new Error('HTTP ' + response.status);
+                }
+                pollTask(taskId);
+            }).catch(function (err) {
+                setStatus('drtvStatus', 'Could not start sync: ' + err.message);
+            });
+        });
+    });
+
+    load();
+})();
+</script>
