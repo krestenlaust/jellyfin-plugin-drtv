@@ -1,0 +1,454 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaInfo;
+using Microsoft.Extensions.Logging;
+
+namespace Jellyfin.Plugin.Drtv;
+
+public class DrtvMediaSourceProvider : IMediaSourceProvider
+{
+    private static readonly ConcurrentDictionary<string, CacheEntry> Cache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ResolveLocks = new(StringComparer.Ordinal);
+    private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    private static readonly string[] DisallowedAccessServices = { "SpokenSubtitles", "SignLanguage", "VisuallyInterpreted" };
+
+    private readonly ILogger<DrtvMediaSourceProvider> _logger;
+
+    public DrtvMediaSourceProvider(ILogger<DrtvMediaSourceProvider> logger)
+    {
+        _logger = logger;
+    }
+
+    private sealed record CacheEntry(MediaSourceInfo Source, DateTime Expires);
+
+    public async Task<IEnumerable<MediaSourceInfo>> GetMediaSources(BaseItem item, CancellationToken cancellationToken)
+    {
+        if (item is null
+            || string.IsNullOrEmpty(item.Path)
+            || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.Empty<MediaSourceInfo>();
+        }
+
+        var episodeId = GetDrtvId(item);
+        if (string.IsNullOrEmpty(episodeId))
+        {
+            return Array.Empty<MediaSourceInfo>();
+        }
+
+        var url = ReadStrmUrl(item.Path);
+        if (string.IsNullOrEmpty(url) || !url.Contains("dr.dk/drtv/", StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.Empty<MediaSourceInfo>();
+        }
+
+        try
+        {
+            var source = await ResolveAsync(item.Id.ToString("N"), url, cancellationToken).ConfigureAwait(false);
+            return source is null ? Array.Empty<MediaSourceInfo>() : new[] { source };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "DRTV: failed to resolve stream for {Url}", url);
+            return Array.Empty<MediaSourceInfo>();
+        }
+    }
+
+    public Task<ILiveStream> OpenMediaSource(string openToken, List<ILiveStream> currentLiveStreams, CancellationToken cancellationToken)
+    {
+        throw new NotSupportedException();
+    }
+
+    private async Task<MediaSourceInfo?> ResolveAsync(string sourceId, string url, CancellationToken cancellationToken)
+    {
+        if (Cache.TryGetValue(url, out var cached) && cached.Expires > DateTime.UtcNow)
+        {
+            return cached.Source;
+        }
+
+        var gate = ResolveLocks.GetOrAdd(url, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Cache.TryGetValue(url, out cached) && cached.Expires > DateTime.UtcNow)
+            {
+                return cached.Source;
+            }
+
+            using var document = await ExtractAsync(url, cancellationToken).ConfigureAwait(false);
+            if (document is null)
+            {
+                return null;
+            }
+
+            var source = BuildMediaSource(sourceId, document);
+            if (source is not null)
+            {
+                Cache[url] = new CacheEntry(source, DateTime.UtcNow.Add(CacheDuration));
+            }
+
+            return source;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<JsonDocument?> ExtractAsync(string url, CancellationToken cancellationToken)
+    {
+        var executable = FindYtDlp();
+        if (executable is null)
+        {
+            _logger.LogError("DRTV: yt-dlp not found (configured path: {Path})", Plugin.Instance.Configuration.YtDlpPath);
+            return null;
+        }
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executable,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("-J");
+        startInfo.ArgumentList.Add("--no-warnings");
+        startInfo.ArgumentList.Add("--no-playlist");
+        startInfo.ArgumentList.Add("--no-cache-dir");
+        startInfo.ArgumentList.Add(url);
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception)
+            {
+                // process already exited
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+
+            _logger.LogWarning("DRTV: yt-dlp timed out for {Url}", url);
+            return null;
+        }
+
+        var stdout = await stdoutTask.ConfigureAwait(false);
+        var stderr = await stderrTask.ConfigureAwait(false);
+        if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+        {
+            _logger.LogWarning("DRTV: yt-dlp failed ({Code}) for {Url}: {Error}", process.ExitCode, url, Truncate(stderr, 300));
+            return null;
+        }
+
+        try
+        {
+            return JsonDocument.Parse(stdout);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogError(ex, "DRTV: could not parse yt-dlp output for {Url}", url);
+            return null;
+        }
+    }
+
+    private MediaSourceInfo? BuildMediaSource(string sourceId, JsonDocument document)
+    {
+        var root = document.RootElement;
+        if (!root.TryGetProperty("formats", out var formatsElement) || formatsElement.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        JsonElement? best = null;
+        double bestScore = double.MinValue;
+        foreach (var format in formatsElement.EnumerateArray())
+        {
+            var vcodec = GetString(format, "vcodec");
+            if (string.IsNullOrEmpty(vcodec) || string.Equals(vcodec, "none", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var formatId = GetString(format, "format_id") ?? string.Empty;
+            if (IsDisallowedAccessService(formatId))
+            {
+                continue;
+            }
+
+            var score = (GetDouble(format, "height") ?? 0) * 1_000_000 + (GetDouble(format, "tbr") ?? 0);
+            if (best is null || score > bestScore)
+            {
+                best = format;
+                bestScore = score;
+            }
+        }
+
+        if (best is null)
+        {
+            return null;
+        }
+
+        var chosen = best.Value;
+        var masterUrl = GetString(chosen, "manifest_url") ?? GetString(chosen, "url");
+        if (string.IsNullOrEmpty(masterUrl))
+        {
+            return null;
+        }
+
+        var videoBitrate = GetDouble(chosen, "tbr");
+        var streams = new List<MediaStream>
+        {
+            new()
+            {
+                Index = 0,
+                Type = MediaStreamType.Video,
+                Codec = NormalizeCodec(GetString(chosen, "vcodec")),
+                Width = (int?)GetDouble(chosen, "width"),
+                Height = (int?)GetDouble(chosen, "height"),
+                BitRate = videoBitrate is { } tbr ? (int)Math.Round(tbr * 1000) : null,
+                AverageFrameRate = (float?)GetDouble(chosen, "fps"),
+                RealFrameRate = (float?)GetDouble(chosen, "fps"),
+                IsDefault = true
+            },
+            new()
+            {
+                Index = 1,
+                Type = MediaStreamType.Audio,
+                Codec = "aac",
+                Channels = 2,
+                SampleRate = 48000,
+                IsDefault = true
+            }
+        };
+
+        if (root.TryGetProperty("subtitles", out var subtitles) && subtitles.ValueKind == JsonValueKind.Object)
+        {
+            var index = 2;
+            foreach (var subtitle in subtitles.EnumerateObject())
+            {
+                var language = subtitle.Name;
+                if (!language.StartsWith("da", StringComparison.OrdinalIgnoreCase)
+                    || IsDisallowedAccessService(language)
+                    || subtitle.Value.ValueKind != JsonValueKind.Array
+                    || subtitle.Value.GetArrayLength() == 0)
+                {
+                    continue;
+                }
+
+                var subtitleUrl = GetString(subtitle.Value[0], "url");
+                if (string.IsNullOrEmpty(subtitleUrl))
+                {
+                    continue;
+                }
+
+                streams.Add(new MediaStream
+                {
+                    Index = index++,
+                    Type = MediaStreamType.Subtitle,
+                    Codec = "vtt",
+                    Language = "da",
+                    Path = subtitleUrl,
+                    IsExternal = true,
+                    Title = SubtitleTitle(language)
+                });
+            }
+        }
+
+        var duration = GetDouble(root, "duration");
+        var bitrate = videoBitrate is { } kbps ? (int)Math.Round((kbps + 192) * 1000) : (int?)null;
+        return new MediaSourceInfo
+        {
+            Id = sourceId,
+            Name = "DRTV",
+            Path = masterUrl,
+            Protocol = MediaProtocol.Http,
+            Container = "hls",
+            Type = MediaSourceType.Default,
+            IsRemote = false,
+            Bitrate = bitrate,
+            SupportsDirectPlay = true,
+            SupportsDirectStream = false,
+            SupportsTranscoding = true,
+            SupportsProbing = false,
+            VideoType = VideoType.VideoFile,
+            RunTimeTicks = duration is > 0 ? (long)(duration.Value * TimeSpan.TicksPerSecond) : null,
+            MediaStreams = streams,
+            DefaultAudioStreamIndex = 1
+        };
+    }
+
+    private static string? GetDrtvId(BaseItem item)
+    {
+        foreach (var pair in item.ProviderIds)
+        {
+            if (string.Equals(pair.Key, "drtv", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(pair.Value))
+            {
+                return pair.Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? ReadStrmUrl(string path)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines(path))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0 && !trimmed.StartsWith('#'))
+                {
+                    return trimmed;
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // unreadable strm
+        }
+
+        return null;
+    }
+
+    private static string? FindYtDlp()
+    {
+        var configured = Plugin.Instance.Configuration.YtDlpPath?.Trim();
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(configured))
+        {
+            candidates.Add(configured);
+            if (!Path.IsPathRooted(configured))
+            {
+                foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator))
+                {
+                    if (!string.IsNullOrWhiteSpace(dir))
+                    {
+                        candidates.Add(Path.Combine(dir, configured));
+                    }
+                }
+            }
+        }
+
+        candidates.AddRange(new[]
+        {
+            "/usr/local/bin/yt-dlp",
+            "/usr/bin/yt-dlp",
+            "/config/tools/yt-dlp",
+            "/usr/local/bin/yt-dlp_linux",
+            "/usr/bin/yt-dlp_linux"
+        });
+
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private static bool IsDisallowedAccessService(string value)
+    {
+        return DisallowedAccessServices.Any(service => value.Contains(service, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string NormalizeCodec(string? vcodec)
+    {
+        if (string.IsNullOrEmpty(vcodec))
+        {
+            return "h264";
+        }
+
+        if (vcodec.StartsWith("avc", StringComparison.OrdinalIgnoreCase))
+        {
+            return "h264";
+        }
+
+        if (vcodec.StartsWith("hev", StringComparison.OrdinalIgnoreCase) || vcodec.StartsWith("hvc", StringComparison.OrdinalIgnoreCase))
+        {
+            return "hevc";
+        }
+
+        if (vcodec.StartsWith("vp09", StringComparison.OrdinalIgnoreCase) || vcodec.StartsWith("vp9", StringComparison.OrdinalIgnoreCase))
+        {
+            return "vp9";
+        }
+
+        if (vcodec.StartsWith("av01", StringComparison.OrdinalIgnoreCase))
+        {
+            return "av1";
+        }
+
+        return vcodec;
+    }
+
+    private static string SubtitleTitle(string language)
+    {
+        return language.ToLowerInvariant() switch
+        {
+            "da" => "Dansk",
+            "da_foreign" => "Dansk (fremmedsprog)",
+            "da_combined" => "Dansk (kombineret)",
+            _ => language
+        };
+    }
+
+    private static string? GetString(JsonElement element, string name)
+    {
+        if (element.ValueKind == JsonValueKind.Object
+            && element.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.String)
+        {
+            return value.GetString();
+        }
+
+        return null;
+    }
+
+    private static double? GetDouble(JsonElement element, string name)
+    {
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(name, out var value))
+        {
+            return null;
+        }
+
+        return value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number) ? number : null;
+    }
+
+    private static string Truncate(string value, int maxLength)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        value = value.Trim();
+        return value.Length <= maxLength ? value : value.Substring(0, maxLength);
+    }
+}
