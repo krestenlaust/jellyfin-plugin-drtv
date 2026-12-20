@@ -21,7 +21,7 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 
     public override Guid Id => Guid.Parse("9a3f6c1e-4f52-4d8a-b9a7-2c5e8d41b6f3");
 
-    public override string Description => "Syncs selected DRTV series into a library folder and streams episodes through yt-dlp.";
+    public override string Description => "Adds DRTV series and films from the Danish broadcaster to your Jellyfin library. Streamed directly from the source.";
 
     public IEnumerable<PluginPageInfo> GetPages()
     {
