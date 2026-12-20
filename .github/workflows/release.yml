@@ -70,6 +70,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           mkdir -p site
+          cp images/drtv.png site/drtv.png
           python3 - <<'PY'
           import datetime, json, os
           version = os.environ['VERSION']
@@ -83,6 +84,7 @@ jobs:
               'overview': meta['overview'],
               'owner': meta['owner'],
               'category': meta['category'],
+              'imageUrl': 'https://kresten.xyz/jellyfin-plugin-drtv/drtv.png',
               'versions': [{
                   'version': version,
                   'changelog': os.popen('git log -1 --pretty=%s').read().strip(),
