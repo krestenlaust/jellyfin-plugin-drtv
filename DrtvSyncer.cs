@@ -9,6 +9,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Configuration;
+using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.Drtv;
@@ -56,6 +58,41 @@ public sealed class DrtvSyncer
         }
     }
 
+    private async Task EnsureLibraryAsync(string libraryPath)
+    {
+        var normalized = libraryPath.TrimEnd(Path.DirectorySeparatorChar);
+        try
+        {
+            foreach (var folder in _libraryManager.GetVirtualFolders())
+            {
+                foreach (var location in folder.Locations ?? Array.Empty<string>())
+                {
+                    if (!string.Equals(Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar), normalized, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    if (folder.CollectionType != CollectionTypeOptions.mixed)
+                    {
+                        _logger.LogWarning("DRTV: library {Library} uses {Path} but is not a \"Mixed movies and shows\" library", folder.Name, libraryPath);
+                    }
+
+                    return;
+                }
+            }
+
+            await _libraryManager.AddVirtualFolder("DRTV", CollectionTypeOptions.mixed, new LibraryOptions
+            {
+                PathInfos = new[] { new MediaPathInfo(libraryPath) }
+            }, true).ConfigureAwait(false);
+            _logger.LogInformation("DRTV: created library DRTV for {Path}", libraryPath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "DRTV: could not create a library for {Path}", libraryPath);
+        }
+    }
+
     private async Task SyncInternalAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
         var config = Plugin.Instance.Configuration;
@@ -68,6 +105,7 @@ public sealed class DrtvSyncer
 
         libraryPath = Path.GetFullPath(libraryPath);
         Directory.CreateDirectory(libraryPath);
+        await EnsureLibraryAsync(libraryPath).ConfigureAwait(false);
         var statePath = Path.Combine(libraryPath, ".drtv-state.json");
         var state = LoadState(statePath);
         var changedPaths = new List<string>();
