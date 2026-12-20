@@ -33,7 +33,7 @@ jobs:
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: dotnet publish Jellyfin.Plugin.Drtv.csproj -c Release -o out -p:Version=${{ steps.version.outputs.version }}
+        run: dotnet publish Jellyfin.Plugin.Drtv.csproj -c Release -o out -p:Version=${{ steps.version.outputs.version }} -p:AssemblyVersion=${{ steps.version.outputs.version }} -p:FileVersion=${{ steps.version.outputs.version }}
 
       - name: Package
         id: package
