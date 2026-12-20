@@ -36,7 +36,7 @@ Metadata page API (no auth):
 - `/episode/{slug}_{id}` -> detail (full description, contextualTitle, duration, images, customFields.AvailableFrom ISO date, season.seasonNumber).
 - `/program/{slug}_{id}` -> standalone film/programme item (title, description, duration, releaseYear, images, customFields.AvailableFrom).
 
-Search API (CORS `*`, browser-callable, no auth):
+Search API (no auth; CORS header is `access-control-allow-origin: https://*.deltatre.digital`, NOT `*`, so browser fetches from the Jellyfin origin fail — plugin proxies it via `GET /Drtv/Search?term=<q>` in `DrtvSearchController.cs`):
 `GET https://api.drtv-platform.dr.dk/api/v2/search?term=<q>&sessionId=<uuid>&group=0&device=web_browser&lang=da&max_results=20&sub=Anonymous&ff=idp,ldp,rpt&segments=drtv,optedout`
 - ALL of `group=0`, `ff`, `segments`, `sub`, `max_results`, `device`, `lang` matter: omitting `ff`/`segments` returns 200 with empty lists; missing `group` gives 400 "group must be int or bool value"; missing sessionId/userId gives 400.
 - Response: `series.items` (show items with path `/serie/...`), `playable.items` (types `episode` and `program`; UI filters out `episode`).
@@ -54,7 +54,8 @@ Stream resolution: yt-dlp extractor `drtv` works (installed on Void host at `~/.
 7. Episode filenames `S<season>E<ep:00> - <title>.strm` and `Season <n>/<n> - Title.strm` styles both parse, but explicit `SyyyyEnn` + `Season yyyy` folder was used.
 8. Plugin task triggers run the sync on server start (StartupTrigger) immediately after plugin load.
 9. Subtitles: `MediaSourceInfo.MediaStreams` entry with `Codec="vtt"`, `Language="da"`, `Path=<vtt url>`, `IsExternal=true`; server sets `DeliveryMethod=External`, `IsExternalUrl=true`, `DeliveryUrl=<vtt url>` for profiles offering vtt/srt external. DRTV VTT CDN returns `Access-Control-Allow-Origin: *`, so the browser can fetch it directly. For transcode/burn-in, `SubtitleEncoder` handles remote external Path via ffmpeg.
-10. Direct play disabled on the dynamic source (`SupportsDirectPlay=false`), container `m3u8`; PlaybackInfo returns `TranscodingUrl` with `TranscodeReasons=ContainerNotSupported`, and Jellyfin remuxes (`-codec:v copy`) HLS master -> own HLS.
+10. Direct play: the dynamic source is advertised for DirectPlay (`SupportsDirectPlay=true`, `Container="hls"`, `IsRemote=false`, `Bitrate` set, `Id=item.Id.ToString("N")`); Jellyfin Web prefers the source with `Id === item.Id`, so the id must match the item id. Clients that cannot direct play HLS get `TranscodingUrl` (`ContainerNotSupported`) and Jellyfin remuxes (`-codec:v copy`) the DRTV master manifest -> own HLS.
+11. Plugin config page `<script>` must live INSIDE the `div[data-role="page"]` element. Jellyfin Web's `viewContainer.normalizeNewView` only sets `hasScript` when `elem.querySelector('script') != null`; a trailing script after the closing page div is dropped/never executed, so no event handlers attach and `load()` never runs (page looked empty and Search did nothing). Also disable browser cache when retesting config page HTML since the embedded resource file is cached aggressively.
 
 ## Seeking: why playback is DirectPlay (not server transcode)
 
@@ -77,14 +78,15 @@ Verified:
 - Plugin loads; config updates via `/Plugins/<guid>/Configuration`; `/web/ConfigurationPages` lists `drtv`; `/web/ConfigurationPage?name=drtv` returns the page.
 - Sync of `badehoteller_404047` + programme `svinkloev-badehotel-_-genopbygningen_214784`: 21 files in ~6s; resync 0 changes; full series Frank & Kastaniegaarden (162 files up to season 10 when cancelled; ~4 min for many seasons due to per-episode detail fetch).
 - Library scan in fresh mixed library produced: Series `Badehoteller` (overview, year, poster/backdrop, provider id drtv), Season `Sæson 1`, 4 Episodes (titles Hornbækhus/Kandestederne/Svinkløv/Melsted, overviews, years, thumbs), Movie `Svinkløv Badehotel - genopbygningen` (year 2019, overview, poster+thumb+backdrop, provider id drtv).
-- PlaybackInfo (with web-like DeviceProfile) returns `MediaSources[0]` = DRTV dynamic source (GUID id, `Path` = akamai master_manifest.m3u8, Container m3u8, h264 video + aac audio + vtt subtitle streams, RunTimeTicks 70200000000, TranscodeReasons ContainerNotSupported) for both episode and movie.
-- Actual playback: GET `TranscodingUrl` -> master playlist 200; variant `main.m3u8` 200; fetched segment `hls1/main/0.ts` = 211,876 bytes valid TS; Jellyfin log shows ffmpeg command `-i "<master_manifest.m3u8>" ... -codec:v:0 copy ...`.
+- PlaybackInfo with web-like DeviceProfile: `MediaSources[0]` is the DRTV source (`Id` = item id N-format, `Container=hls`, `SupportsDirectPlay=true`, `Path`=akamai master_manifest.m3u8; RunTimeTicks 70200000000; video+audio+vtt streams). In headless Chromium with a real click on Play (`cdp_play_test.mjs`, 7/7 pass): playback starts, duration 7020.44s, subtitle track "Dansk", hls.js fetches manifest/variants/segments directly from akamaized.net (0 Jellyfin transcode playlists), seek to 30:00 and back to 10:00 works (byte-range requests from the mp4).
+- Fallback transcode (profile without HLS direct play): `/Videos/{id}/master.m3u8` 200, first segment 211,876 bytes valid TS in ~2.2s (plays from start; seek limited by ffmpeg fMP4 bug).
+- Config page in headless Chromium (`cdp_search_test.mjs`): load() populates fields (`/media/drtv`, `/tools/yt-dlp`, saved URLs); search "badehotel" calls `/Drtv/Search?term=badehotel` and renders Series `Badehoteller` plus Films `Svinkløv Badehotel - genopbygningen` (Added) and `Sonja Oppenhagen - Linedansen gennem livet` (Add).
 
-Not verified / remaining:
-- Visual check of the config page in a real browser (no browser tool available during session); JS is plain fetch + DOM, endpoints verified separately. The m3u8 request in config page test must use dashed GUID for `/Videos/{itemId}/...` (API `/Items` returns Id in N-format `32hex` which `Guid.Parse` in DynamicHlsHelper rejects; clients use dashed ids).
-- Item runtime null (see gotcha 5).
-- Subtitle DeliveryUrl value was confirmed to be direct CDN URL; not fetched in player.
-- No unit tests; no repo commit (git repo initialized, everything untracked/unstaged; user rule: never commit).
+Known remaining:
+- Item runtime null until playback (see gotcha 5).
+- Subtitle track present in player; VTT fetched by hls.js/native subtitle rendering (textTracks length 1 verified).
+- No unit tests yet.
+- Everything committed on main (4 initial commits + settings/search fixes).
 
 ## Next steps
 
