@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
@@ -20,6 +22,8 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
 {
     private static readonly ConcurrentDictionary<string, CacheEntry> Cache = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> ResolveLocks = new(StringComparer.Ordinal);
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly Regex AttributeRegex = new("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)", RegexOptions.Compiled);
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
     private static readonly string[] DisallowedAccessServices = { "SpokenSubtitles", "SignLanguage", "VisuallyInterpreted" };
 
@@ -96,7 +100,7 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
                 return null;
             }
 
-            var source = BuildMediaSource(sourceId, document);
+            var source = await BuildMediaSourceAsync(sourceId, document, cancellationToken).ConfigureAwait(false);
             if (source is not null)
             {
                 Cache[url] = new CacheEntry(source, DateTime.UtcNow.Add(CacheDuration));
@@ -182,7 +186,7 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
         }
     }
 
-    private MediaSourceInfo? BuildMediaSource(string sourceId, JsonDocument document)
+    private async Task<MediaSourceInfo?> BuildMediaSourceAsync(string sourceId, JsonDocument document, CancellationToken cancellationToken)
     {
         var root = document.RootElement;
         if (!root.TryGetProperty("formats", out var formatsElement) || formatsElement.ValueKind != JsonValueKind.Array)
@@ -226,12 +230,60 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
             return null;
         }
 
-        var videoBitrate = GetDouble(chosen, "tbr");
-        var streams = new List<MediaStream>
+        var variantUrl = GetString(chosen, "url");
+        var manifest = await FetchManifestAsync(masterUrl, cancellationToken).ConfigureAwait(false);
+        var layout = ParseManifest(manifest, masterUrl);
+
+        var audioStreams = new List<MediaStream>();
+        var variantIndex = 0;
+        if (layout is not null)
         {
-            new()
+            variantIndex = layout.Variants.FindIndex(variant =>
+                !string.IsNullOrEmpty(variantUrl)
+                && string.Equals(variant.Url, variantUrl, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var defaultAudioIndex = 0;
+        if (layout is null || variantIndex < 0)
+        {
+            audioStreams.Add(new MediaStream
             {
                 Index = 0,
+                Type = MediaStreamType.Audio,
+                Codec = "aac",
+                Channels = 2,
+                SampleRate = 48000,
+                IsDefault = true
+            });
+            variantIndex = 0;
+        }
+        else
+        {
+            // Jellyfin treats every audio stream except the first as "secondary audio", so only the
+            // first ffmpeg audio rendition is exposed as an audio track. Later renditions stay as
+            // padding entries so Jellyfin's ffmpeg stream index still matches the manifest.
+            for (var i = 0; i < layout.Audios.Count; i++)
+            {
+                audioStreams.Add(new MediaStream
+                {
+                    Index = i,
+                    Type = i == 0 ? MediaStreamType.Audio : MediaStreamType.Data,
+                    Codec = "aac",
+                    Channels = layout.Audios[i].Channels,
+                    SampleRate = 48000,
+                    IsDefault = i == 0
+                });
+            }
+        }
+
+        var videoBitrate = GetDouble(chosen, "tbr");
+        var streams = new List<MediaStream>(audioStreams);
+        var nextIndex = audioStreams.Count;
+        if (layout is null || variantIndex < 0)
+        {
+            streams.Add(new MediaStream
+            {
+                Index = nextIndex++,
                 Type = MediaStreamType.Video,
                 Codec = NormalizeCodec(GetString(chosen, "vcodec")),
                 Width = (int?)GetDouble(chosen, "width"),
@@ -240,21 +292,50 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
                 AverageFrameRate = (float?)GetDouble(chosen, "fps"),
                 RealFrameRate = (float?)GetDouble(chosen, "fps"),
                 IsDefault = true
-            },
-            new()
+            });
+        }
+        else
+        {
+            // Jellyfin maps ffmpeg streams by position in this list (EncodingHelper.FindIndex),
+            // so every DRTV variant ffmpeg sees must be present in manifest order.
+            var chosenStream = new MediaStream
             {
-                Index = 1,
-                Type = MediaStreamType.Audio,
-                Codec = "aac",
-                Channels = 2,
-                SampleRate = 48000,
+                Index = audioStreams.Count,
+                Type = MediaStreamType.Video,
+                Codec = NormalizeCodec(GetString(chosen, "vcodec")),
+                Width = (int?)GetDouble(chosen, "width"),
+                Height = (int?)GetDouble(chosen, "height"),
+                BitRate = videoBitrate is { } tbr ? (int)Math.Round(tbr * 1000) : null,
+                AverageFrameRate = (float?)GetDouble(chosen, "fps"),
+                RealFrameRate = (float?)GetDouble(chosen, "fps"),
                 IsDefault = true
+            };
+            nextIndex = audioStreams.Count + 1;
+            for (var i = 0; i < layout.Variants.Count; i++)
+            {
+                if (i == variantIndex)
+                {
+                    streams.Add(chosenStream);
+                    continue;
+                }
+
+                var variant = layout.Variants[i];
+                streams.Add(new MediaStream
+                {
+                    Index = nextIndex++,
+                    Type = MediaStreamType.Video,
+                    Codec = variant.Codec,
+                    Width = variant.Width,
+                    Height = variant.Height,
+                    BitRate = variant.BitRate,
+                    IsDefault = false
+                });
             }
-        };
+        }
 
         if (root.TryGetProperty("subtitles", out var subtitles) && subtitles.ValueKind == JsonValueKind.Object)
         {
-            var index = 2;
+            var index = nextIndex;
             foreach (var subtitle in subtitles.EnumerateObject())
             {
                 var language = subtitle.Name;
@@ -304,8 +385,140 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
             VideoType = VideoType.VideoFile,
             RunTimeTicks = duration is > 0 ? (long)(duration.Value * TimeSpan.TicksPerSecond) : null,
             MediaStreams = streams,
-            DefaultAudioStreamIndex = 1
+            DefaultAudioStreamIndex = defaultAudioIndex
         };
+    }
+
+    private static async Task<string?> FetchManifestAsync(string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await Http.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private sealed record AudioRendition(string GroupId, int Channels);
+
+    private sealed record VideoVariant(string Url, string? AudioGroup, string Codec, int? Width, int? Height, int? BitRate);
+
+    private sealed record ManifestLayout(List<AudioRendition> Audios, List<VideoVariant> Variants);
+
+    private static ManifestLayout? ParseManifest(string? manifest, string masterUrl)
+    {
+        if (string.IsNullOrEmpty(manifest))
+        {
+            return null;
+        }
+
+        var audios = new List<AudioRendition>();
+        var variants = new List<VideoVariant>();
+        Dictionary<string, string>? pendingVariant = null;
+        foreach (var rawLine in manifest.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            if (line.StartsWith("#EXT-X-MEDIA:", StringComparison.Ordinal))
+            {
+                var attributes = ParseAttributes(line.Substring("#EXT-X-MEDIA:".Length));
+                if (attributes.TryGetValue("TYPE", out var type)
+                    && string.Equals(type, "AUDIO", StringComparison.OrdinalIgnoreCase))
+                {
+                    var groupId = attributes.GetValueOrDefault("GROUP-ID") ?? string.Empty;
+                    var channels = attributes.TryGetValue("CHANNELS", out var channelText)
+                        && int.TryParse(channelText, out var parsedChannels) ? parsedChannels : 2;
+                    audios.Add(new AudioRendition(groupId, channels));
+                }
+
+                continue;
+            }
+
+            if (line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
+            {
+                pendingVariant = ParseAttributes(line.Substring("#EXT-X-STREAM-INF:".Length));
+                continue;
+            }
+
+            if (line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            if (pendingVariant is not null)
+            {
+                var variantUrl = ResolveUrl(masterUrl, line);
+                pendingVariant.TryGetValue("AUDIO", out var audioGroup);
+                int? width = null;
+                int? height = null;
+                if (pendingVariant.TryGetValue("RESOLUTION", out var resolution))
+                {
+                    var parts = resolution.Split('x');
+                    if (parts.Length == 2
+                        && int.TryParse(parts[0], out var parsedWidth)
+                        && int.TryParse(parts[1], out var parsedHeight))
+                    {
+                        width = parsedWidth;
+                        height = parsedHeight;
+                    }
+                }
+
+                int? bandwidth = pendingVariant.TryGetValue("BANDWIDTH", out var bandwidthText)
+                    && int.TryParse(bandwidthText, out var parsedBandwidth) ? parsedBandwidth : null;
+                var codec = "h264";
+                if (pendingVariant.TryGetValue("CODECS", out var codecs))
+                {
+                    var videoCodec = codecs.Split(',').FirstOrDefault()?.Trim();
+                    if (!string.IsNullOrEmpty(videoCodec))
+                    {
+                        codec = NormalizeCodec(videoCodec);
+                    }
+                }
+
+                variants.Add(new VideoVariant(variantUrl, audioGroup, codec, width, height, bandwidth));
+                pendingVariant = null;
+            }
+        }
+
+        return variants.Count == 0 ? null : new ManifestLayout(audios, variants);
+    }
+
+    private static Dictionary<string, string> ParseAttributes(string text)
+    {
+        var attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Match match in AttributeRegex.Matches(text))
+        {
+            var value = match.Groups[2].Value.Trim();
+            if (value.Length >= 2 && value[0] == '"' && value[^1] == '"')
+            {
+                value = value.Substring(1, value.Length - 2);
+            }
+
+            attributes[match.Groups[1].Value] = value;
+        }
+
+        return attributes;
+    }
+
+    private static string ResolveUrl(string baseUrl, string relative)
+    {
+        return Uri.TryCreate(new Uri(baseUrl), relative, out var resolved) ? resolved.AbsoluteUri : relative;
     }
 
     private static string? GetDrtvId(BaseItem item)
