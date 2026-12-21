@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -13,12 +14,21 @@ public class DrtvSyncTask : IScheduledTask
     private readonly ILogger<DrtvSyncTask> _logger;
     private readonly ILibraryManager _libraryManager;
     private readonly ILibraryMonitor _libraryMonitor;
+    private readonly IProviderManager _providerManager;
+    private readonly IDirectoryService _directoryService;
 
-    public DrtvSyncTask(ILogger<DrtvSyncTask> logger, ILibraryManager libraryManager, ILibraryMonitor libraryMonitor)
+    public DrtvSyncTask(
+        ILogger<DrtvSyncTask> logger,
+        ILibraryManager libraryManager,
+        ILibraryMonitor libraryMonitor,
+        IProviderManager providerManager,
+        IDirectoryService directoryService)
     {
         _logger = logger;
         _libraryManager = libraryManager;
         _libraryMonitor = libraryMonitor;
+        _providerManager = providerManager;
+        _directoryService = directoryService;
     }
 
     public string Name => "DRTV Sync";
@@ -31,7 +41,7 @@ public class DrtvSyncTask : IScheduledTask
 
     public Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
-        var syncer = new DrtvSyncer(_logger, _libraryManager, _libraryMonitor);
+        var syncer = new DrtvSyncer(_logger, _libraryManager, _libraryMonitor, _providerManager, _directoryService);
         return syncer.SyncAsync(progress, cancellationToken);
     }
 

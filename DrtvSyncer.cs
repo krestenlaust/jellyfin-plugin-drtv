@@ -2,13 +2,16 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
@@ -24,20 +27,35 @@ public sealed class DrtvSyncer
         ".strm", ".nfo", ".jpg", ".jpeg", ".png", ".vtt", ".srt"
     };
 
+    private static readonly MetadataField[] SeriesLockedFields = { MetadataField.Name, MetadataField.Overview, MetadataField.Studios };
+    private static readonly MetadataField[] MovieLockedFields = { MetadataField.Name, MetadataField.Overview, MetadataField.Studios };
+    private static readonly MetadataField[] EpisodeLockedFields = { MetadataField.Name, MetadataField.Overview };
+
     private readonly ILogger _logger;
     private readonly ILibraryManager _libraryManager;
     private readonly ILibraryMonitor _libraryMonitor;
+    private readonly IProviderManager _providerManager;
+    private readonly IDirectoryService _directoryService;
 
-    public DrtvSyncer(ILogger logger, ILibraryManager libraryManager, ILibraryMonitor libraryMonitor)
+    public DrtvSyncer(
+        ILogger logger,
+        ILibraryManager libraryManager,
+        ILibraryMonitor libraryMonitor,
+        IProviderManager providerManager,
+        IDirectoryService directoryService)
     {
         _logger = logger;
         _libraryManager = libraryManager;
         _libraryMonitor = libraryMonitor;
+        _providerManager = providerManager;
+        _directoryService = directoryService;
     }
 
     private sealed class SyncState
     {
         public Dictionary<string, ItemState> Items { get; set; } = new();
+
+        public Dictionary<string, string> NfoHashes { get; set; } = new();
     }
 
     private sealed class ItemState
@@ -169,6 +187,13 @@ public sealed class DrtvSyncer
                 _logger.LogInformation("DRTV: removed de-selected item, deleted {Count} files from {Folder}", removed, folder);
             }
 
+            foreach (var hashPath in state.NfoHashes.Keys
+                         .Where(k => k.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                         .ToList())
+            {
+                state.NfoHashes.Remove(hashPath);
+            }
+
             state.Items.Remove(id);
         }
 
@@ -211,10 +236,7 @@ public sealed class DrtvSyncer
         var expected = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "tvshow.nfo", "poster.jpg", "fanart.jpg" };
 
         var nfoPath = Path.Combine(seriesDir, "tvshow.nfo");
-        if (WriteTextIfChanged(nfoPath, BuildSeriesNfo(series)))
-        {
-            changedPaths.Add(nfoPath);
-        }
+        WriteNfoIfChanged(nfoPath, BuildSeriesNfo(series), state, changedPaths);
 
         await SyncImageAsync(client, series.PosterUrl, Path.Combine(seriesDir, "poster.jpg"), 800, 1200, changedPaths, cancellationToken).ConfigureAwait(false);
         await SyncImageAsync(client, series.FanartUrl, Path.Combine(seriesDir, "fanart.jpg"), 1280, 720, changedPaths, cancellationToken).ConfigureAwait(false);
@@ -255,6 +277,22 @@ public sealed class DrtvSyncer
                     expected.Add(existingRel.Replace('\\', '/'));
                     expected.Add(existingBase + ".nfo");
                     expected.Add(existingBase + "-thumb.jpg");
+                    var existingNfo = Path.Combine(seriesDir, existingBase + ".nfo");
+                    if (File.Exists(existingNfo) && File.ReadAllText(existingNfo).Contains("lockdata", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            await client.EnrichEpisodeAsync(episode, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _logger.LogDebug(ex, "DRTV: failed to load episode details for {Episode}", episode.Path);
+                        }
+
+                        WriteNfoIfChanged(existingNfo, BuildEpisodeNfo(series, season, episode), state, changedPaths);
+                    }
+
+                    await SyncLibraryItemAsync(Path.Combine(seriesDir, existingRel), false, episode.Overview, EpisodeLockedFields, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -289,10 +327,7 @@ public sealed class DrtvSyncer
                 }
 
                 var episodeNfoPath = Path.Combine(targetDir, fileBase + ".nfo");
-                if (WriteTextIfChanged(episodeNfoPath, BuildEpisodeNfo(series, season, episode)))
-                {
-                    changedPaths.Add(episodeNfoPath);
-                }
+                WriteNfoIfChanged(episodeNfoPath, BuildEpisodeNfo(series, season, episode), state, changedPaths);
 
                 expected.Add($"{seasonFolder}/{fileBase}.strm");
                 expected.Add($"{seasonFolder}/{fileBase}.nfo");
@@ -319,6 +354,7 @@ public sealed class DrtvSyncer
         }
 
         PruneItemFolder(seriesDir, expected, changedPaths);
+        await SyncLibraryItemAsync(seriesDir, true, series.Overview, SeriesLockedFields, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SyncMovieAsync(
@@ -358,10 +394,7 @@ public sealed class DrtvSyncer
         }
 
         var nfoPath = Path.Combine(movieDir, fileBase + ".nfo");
-        if (WriteTextIfChanged(nfoPath, BuildMovieNfo(movie)))
-        {
-            changedPaths.Add(nfoPath);
-        }
+        WriteNfoIfChanged(nfoPath, BuildMovieNfo(movie), state, changedPaths);
 
         await SyncImageAsync(client, movie.PosterUrl, Path.Combine(movieDir, "poster.jpg"), 800, 1200, changedPaths, cancellationToken).ConfigureAwait(false);
         await SyncImageAsync(client, movie.FanartUrl, Path.Combine(movieDir, "fanart.jpg"), 1280, 720, changedPaths, cancellationToken).ConfigureAwait(false);
@@ -385,6 +418,7 @@ public sealed class DrtvSyncer
 
         _logger.LogInformation("DRTV: synced movie {Title}", movie.Title);
         PruneItemFolder(movieDir, expected, changedPaths);
+        await SyncLibraryItemAsync(strmPath, false, movie.Overview, MovieLockedFields, cancellationToken).ConfigureAwait(false);
     }
 
     private string PrepareItemFolder(
@@ -491,6 +525,55 @@ public sealed class DrtvSyncer
         }
     }
 
+    private async Task SyncLibraryItemAsync(
+        string path,
+        bool isFolder,
+        string? overview,
+        MetadataField[] lockedFields,
+        CancellationToken cancellationToken)
+    {
+        var item = _libraryManager.FindByPath(path, isFolder);
+        if (item is null)
+        {
+            return;
+        }
+
+        var changed = false;
+        if (item.IsLocked)
+        {
+            item.IsLocked = false;
+            changed = true;
+        }
+
+        if (!item.LockedFields.SequenceEqual(lockedFields))
+        {
+            item.LockedFields = lockedFields;
+            changed = true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(overview) && !string.Equals(item.Overview, overview, StringComparison.Ordinal))
+        {
+            item.Overview = overview;
+            changed = true;
+        }
+
+        if (!changed)
+        {
+            return;
+        }
+
+        await _libraryManager.UpdateItemAsync(item, item.GetParent(), ItemUpdateType.MetadataEdit, cancellationToken).ConfigureAwait(false);
+        var options = new MetadataRefreshOptions(_directoryService)
+        {
+            MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+            ImageRefreshMode = MetadataRefreshMode.None,
+            ReplaceAllMetadata = false,
+            ReplaceAllImages = false
+        };
+        _providerManager.QueueRefresh(item.Id, options, RefreshPriority.High);
+        _logger.LogInformation("DRTV: unlocked metadata for {Item}", item.Name);
+    }
+
     private static string? ExtractEpisodeId(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
@@ -545,7 +628,7 @@ public sealed class DrtvSyncer
 
         root.Add(new XElement("studio", "DR"));
         root.Add(new XElement("uniqueid", new XAttribute("type", "drtv"), new XAttribute("default", "true"), series.Id));
-        root.Add(new XElement("lockdata", "true"));
+        root.Add(new XElement("lockedfields", "Name|Overview|Studios"));
 
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" + root;
     }
@@ -583,7 +666,7 @@ public sealed class DrtvSyncer
 
         root.Add(new XElement("studio", "DR"));
         root.Add(new XElement("uniqueid", new XAttribute("type", "drtv"), new XAttribute("default", "true"), movie.Id));
-        root.Add(new XElement("lockdata", "true"));
+        root.Add(new XElement("lockedfields", "Name|Overview|Studios"));
 
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" + root;
     }
@@ -618,7 +701,7 @@ public sealed class DrtvSyncer
 
         root.Add(new XElement("language", "da"));
         root.Add(new XElement("uniqueid", new XAttribute("type", "drtv"), new XAttribute("default", "true"), episode.Id));
-        root.Add(new XElement("lockdata", "true"));
+        root.Add(new XElement("lockedfields", "Name|Overview"));
 
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" + root;
     }
@@ -644,6 +727,26 @@ public sealed class DrtvSyncer
         }
 
         return result;
+    }
+
+    private static bool WriteNfoIfChanged(string path, string content, SyncState state, List<string> changedPaths)
+    {
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
+        if (File.Exists(path)
+            && state.NfoHashes.TryGetValue(path, out var previousHash)
+            && string.Equals(previousHash, hash, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var written = WriteTextIfChanged(path, content);
+        if (written)
+        {
+            changedPaths.Add(path);
+        }
+
+        state.NfoHashes[path] = hash;
+        return written;
     }
 
     private static bool WriteTextIfChanged(string path, string content)

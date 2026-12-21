@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -156,7 +157,7 @@ public sealed class DrtvClient : IDisposable
         {
             Id = GetIdFromPath(seriesPath) ?? string.Empty,
             Title = Str(show, "title") ?? Str(item, "title") ?? "DRTV",
-            Overview = Str(show, "description") ?? Str(show, "shortDescription") ?? Str(item, "description"),
+            Overview = CleanOverview(Str(show, "shortDescription") ?? Str(show, "description") ?? Str(item, "shortDescription") ?? Str(item, "description")),
             Year = Int(show, "releaseYear") ?? Int(item, "releaseYear"),
             PosterUrl = ImageUrl(show, "poster") ?? ImageUrl(show, "tile"),
             FanartUrl = ImageUrl(show, "wallpaper") ?? ImageUrl(show, "tile"),
@@ -226,7 +227,7 @@ public sealed class DrtvClient : IDisposable
                 Path = path,
                 Number = number,
                 Title = CleanTitle(Str(episodeElement, "contextualTitle"), Str(episodeElement, "episodeName"), Str(episodeElement, "title")),
-                Overview = Str(episodeElement, "shortDescription") ?? Str(episodeElement, "description"),
+                Overview = CleanOverview(Str(episodeElement, "shortDescription") ?? Str(episodeElement, "description")),
                 DurationSeconds = Int(episodeElement, "duration"),
                 ThumbUrl = ImageUrl(episodeElement, "tile"),
                 Year = Int(episodeElement, "releaseYear")
@@ -245,7 +246,7 @@ public sealed class DrtvClient : IDisposable
             episode.Title = detailTitle;
         }
 
-        episode.Overview = Str(item, "description") ?? Str(item, "shortDescription") ?? episode.Overview;
+        episode.Overview = CleanOverview(Str(item, "shortDescription") ?? Str(item, "description")) ?? episode.Overview;
         episode.DurationSeconds = Int(item, "duration") ?? episode.DurationSeconds;
         episode.Number = Int(item, "episodeNumber") ?? episode.Number;
         episode.ThumbUrl = ImageUrl(item, "tile") ?? episode.ThumbUrl;
@@ -273,7 +274,7 @@ public sealed class DrtvClient : IDisposable
             Id = GetIdFromPath(path) ?? string.Empty,
             Path = path,
             Title = CleanTitle(Str(item, "title"), Str(item, "contextualTitle")),
-            Overview = Str(item, "description") ?? Str(item, "shortDescription"),
+            Overview = CleanOverview(Str(item, "shortDescription") ?? Str(item, "description")),
             Year = Int(item, "releaseYear"),
             DurationSeconds = Int(item, "duration"),
             Genres = StringList(item, "genres"),
@@ -409,6 +410,22 @@ public sealed class DrtvClient : IDisposable
         }
 
         return result;
+    }
+
+    private static string? CleanOverview(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var line = text.Replace("\r\n", "\n").Replace('\r', '\n')
+            .Split('\n')
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0)
+            .OrderByDescending(l => l.Length)
+            .FirstOrDefault();
+        return string.IsNullOrWhiteSpace(line) ? null : Regex.Replace(line, @"\s+", " ");
     }
 
     private static string CleanTitle(params string?[] candidates)
