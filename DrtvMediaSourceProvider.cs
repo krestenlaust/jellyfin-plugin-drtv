@@ -360,7 +360,7 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
                     Type = MediaStreamType.Subtitle,
                     Codec = "vtt",
                     Language = "da",
-                    Path = subtitleUrl,
+                    Path = "/Drtv/Subtitle?url=" + Uri.EscapeDataString(subtitleUrl),
                     IsExternal = true,
                     Title = SubtitleTitle(language)
                 });
