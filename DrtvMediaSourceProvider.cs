@@ -25,7 +25,7 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
     private static readonly Regex AttributeRegex = new("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)", RegexOptions.Compiled);
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
-    private static readonly string[] DisallowedAccessServices = { "SpokenSubtitles", "SignLanguage", "VisuallyInterpreted" };
+    private static readonly string[] DisallowedAccessServices = { "AudioDescription", "SpokenSubtitles", "SignLanguage", "VisuallyInterpreted" };
 
     private readonly ILogger<DrtvMediaSourceProvider> _logger;
 
@@ -205,7 +205,8 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
             }
 
             var formatId = GetString(format, "format_id") ?? string.Empty;
-            if (IsDisallowedAccessService(formatId))
+            var formatManifestUrl = GetString(format, "manifest_url") ?? GetString(format, "url") ?? string.Empty;
+            if (IsDisallowedAccessService(formatId) || IsDisallowedAccessService(formatManifestUrl))
             {
                 continue;
             }
