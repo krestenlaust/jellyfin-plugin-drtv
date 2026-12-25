@@ -277,6 +277,13 @@ public sealed class DrtvSyncer
                     expected.Add(existingRel.Replace('\\', '/'));
                     expected.Add(existingBase + ".nfo");
                     expected.Add(existingBase + "-thumb.jpg");
+                    expected.Add(existingBase + ".da.vtt");
+                    var existingSubtitle = Path.Combine(seriesDir, existingBase + ".da.vtt");
+                    if (WriteTextIfChanged(existingSubtitle, "WEBVTT\n"))
+                    {
+                        changedPaths.Add(existingSubtitle);
+                    }
+
                     var existingNfo = Path.Combine(seriesDir, existingBase + ".nfo");
                     if (File.Exists(existingNfo) && File.ReadAllText(existingNfo).Contains("lockdata", StringComparison.OrdinalIgnoreCase))
                     {
@@ -329,8 +336,15 @@ public sealed class DrtvSyncer
                 var episodeNfoPath = Path.Combine(targetDir, fileBase + ".nfo");
                 WriteNfoIfChanged(episodeNfoPath, BuildEpisodeNfo(series, season, episode), state, changedPaths);
 
+                var episodeSubtitlePath = Path.Combine(targetDir, fileBase + ".da.vtt");
+                if (WriteTextIfChanged(episodeSubtitlePath, "WEBVTT\n"))
+                {
+                    changedPaths.Add(episodeSubtitlePath);
+                }
+
                 expected.Add($"{seasonFolder}/{fileBase}.strm");
                 expected.Add($"{seasonFolder}/{fileBase}.nfo");
+                expected.Add($"{seasonFolder}/{fileBase}.da.vtt");
 
                 if (!string.IsNullOrEmpty(episode.ThumbUrl))
                 {
@@ -383,6 +397,7 @@ public sealed class DrtvSyncer
         {
             fileBase + ".strm",
             fileBase + ".nfo",
+            fileBase + ".da.vtt",
             "poster.jpg",
             "fanart.jpg"
         };
@@ -391,6 +406,12 @@ public sealed class DrtvSyncer
         if (WriteTextIfChanged(strmPath, ToDrtvUrl(movie.Path) + "\n"))
         {
             changedPaths.Add(strmPath);
+        }
+
+        var movieSubtitlePath = Path.Combine(movieDir, fileBase + ".da.vtt");
+        if (WriteTextIfChanged(movieSubtitlePath, "WEBVTT\n"))
+        {
+            changedPaths.Add(movieSubtitlePath);
         }
 
         var nfoPath = Path.Combine(movieDir, fileBase + ".nfo");

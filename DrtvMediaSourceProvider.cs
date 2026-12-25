@@ -367,6 +367,37 @@ public class DrtvMediaSourceProvider : IMediaSourceProvider
             }
         }
 
+        var nextRemappedIndex = 1;
+        MediaStream? primarySubtitle = null;
+        foreach (var stream in streams)
+        {
+            if (stream.Type == MediaStreamType.Subtitle)
+            {
+                if (primarySubtitle is null)
+                {
+                    primarySubtitle = stream;
+                    stream.Index = 0;
+                }
+            }
+            else
+            {
+                stream.Index = nextRemappedIndex++;
+            }
+        }
+
+        if (primarySubtitle is not null)
+        {
+            foreach (var stream in streams)
+            {
+                if (stream.Type == MediaStreamType.Subtitle && !ReferenceEquals(stream, primarySubtitle))
+                {
+                    stream.Index = nextRemappedIndex++;
+                }
+            }
+        }
+
+        defaultAudioIndex = streams.FirstOrDefault(stream => stream.Type == MediaStreamType.Audio && stream.IsDefault)?.Index ?? 0;
+
         var duration = GetDouble(root, "duration");
         var bitrate = videoBitrate is { } kbps ? (int)Math.Round((kbps + 192) * 1000) : (int?)null;
         return new MediaSourceInfo
